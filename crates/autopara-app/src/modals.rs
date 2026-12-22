@@ -251,7 +251,7 @@ fn modal_dismissed_id() -> egui::Id {
 }
 
 /// True once per click on the dimmed area around a dialog. Read by the app after the
-/// dialog is drawn and treated as "Cancel".
+/// dialog is drawn and treated as "Cancel"; the settings dialog takes it first and saves.
 pub fn take_backdrop_click(ctx: &egui::Context) -> bool {
     ctx.data_mut(|d| d.remove_temp::<bool>(modal_dismissed_id()))
         .unwrap_or(false)
@@ -966,6 +966,12 @@ pub fn show_settings_modal(
         });
     });
 
+    // clicking away or closing the window keeps the changes; only Cancel and Esc drop them
+    let left = take_backdrop_click(ctx) || ctx.input(|i| i.viewport().close_requested());
+    if left && matches!(outcome, ModalOutcome::None) {
+        outcome = ModalOutcome::SaveSettings(modal.clone());
+    }
+
     outcome
 }
 
@@ -1388,4 +1394,63 @@ pub fn show_delete_confirm_modal(
         });
     });
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, pos2};
+
+    /// Ticking a switch and clicking outside the dialog must save it, not drop it.
+    #[test]
+    fn click_outside_settings_saves_changes() {
+        const LABEL: &str = "Open calendar meetings automatically";
+        fn find(shape: &Shape) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == LABEL => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                Shape::Vec(v) => v.iter().find_map(find),
+                _ => None,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let gcal = GcalStatus { connected: true, ..Default::default() };
+        let mut modal = SettingsModal::from_settings(&Settings::default());
+        let mut frame = |events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 1600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut outcome = ModalOutcome::None;
+            let out = ctx.run(input, |ctx| {
+                outcome = show_settings_modal(
+                    ctx, &mut modal, None, false, Some(&gcal), false,
+                    crate::palette::dark_palette(), Lang::En, 1.0,
+                );
+            });
+            (outcome, out.shapes.iter().find_map(|s| find(&s.shape)))
+        };
+
+        frame(vec![]);
+        frame(vec![]);
+        let pos = frame(vec![]).1.unwrap_or(pos2(-1.0, -1.0));
+        let mut click = |pos: Pos2| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            };
+            frame(vec![Event::PointerMoved(pos)]);
+            frame(vec![button(true)]);
+            frame(vec![button(false)]).0
+        };
+        assert!(matches!(click(pos), ModalOutcome::None));
+        let outside = click(pos2(5.0, 5.0));
+        assert!(matches!(outside, ModalOutcome::SaveSettings(s) if s.gcal_auto_open));
+    }
 }
