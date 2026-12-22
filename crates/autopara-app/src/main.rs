@@ -1977,7 +1977,10 @@ impl eframe::App for AutoParaApp {
             "AutoPara — автозапуск созвонів і пар",
             "AutoPara — auto-join calls & classes",
         );
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.to_string()));
+        // any viewport command asks for another frame, so sending it every frame never lets us idle
+        if ctx.input(|i| i.viewport().title.as_deref() != Some(title)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.to_string()));
+        }
 
         // Poll async GitHub update worker messages
         self.poll_update_messages(ctx);
@@ -2220,8 +2223,10 @@ impl eframe::App for AutoParaApp {
             }
         }
 
-        // Keep clock & now-line smooth (1Hz repaint)
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        // Keep clock & now-line smooth (1Hz repaint); hidden in the tray there is nothing to draw
+        if platform::window_visible() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
     }
 }
 
@@ -2456,4 +2461,53 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(AutoParaApp::new(cc, backend, start_hidden)))),
     )
+}
+
+// Windows only: the tray icon cannot be created off the main thread on macOS
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use eframe::App;
+    use egui::{ViewportCommand, ViewportId};
+
+    /// An idle window must sleep between clock ticks: redrawing non-stop drains the battery.
+    #[test]
+    fn idle_window_does_not_redraw_nonstop() {
+        let dir = std::env::temp_dir().join(format!("autopara-idle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = Arc::new(Mutex::new(SharedBackend {
+            storage: Storage::open(dir.join("test.db")).unwrap(),
+            scheduler: SchedulerEngine::new(),
+            pending_catchups: Vec::new(),
+            dirty: false,
+        }));
+        let ctx = egui::Context::default();
+        let mut app =
+            AutoParaApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), backend, false);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut title = None;
+        let mut nonstop = 0;
+        for n in 0..40 {
+            // let hover and opening animations, and the first scheduler tick, settle
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(ViewportId::ROOT).or_default().title.clone_from(&title);
+            let out = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+            let root = &out.viewport_output[&ViewportId::ROOT];
+            for cmd in &root.commands {
+                if let ViewportCommand::Title(t) = cmd {
+                    title = Some(t.clone());
+                }
+            }
+            if n >= 20 && root.repaint_delay < std::time::Duration::from_millis(500) {
+                nonstop += 1;
+            }
+        }
+        app.should_quit.store(true, Ordering::Relaxed);
+        drop(app);
+        // the background thread lets go of the database within its 100 ms step
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(nonstop <= 2, "{nonstop} of 20 idle frames asked for another one at once");
+    }
 }

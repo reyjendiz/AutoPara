@@ -1,8 +1,27 @@
 #[cfg(windows)]
 use std::sync::atomic::{AtomicIsize, Ordering};
+#[cfg(not(windows))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[cfg(not(windows))]
+static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
+
+/// Asks Windows itself: a second AutoPara launch shows our window from another process.
+#[cfg(windows)]
+pub fn window_visible() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    let raw = MAIN_HWND.load(Ordering::Relaxed);
+    // SAFETY: `raw` was captured from our own main window.
+    raw == 0 || unsafe { IsWindowVisible(raw as windows_sys::Win32::Foundation::HWND) } != 0
+}
+
+#[cfg(not(windows))]
+pub fn window_visible() -> bool {
+    WINDOW_VISIBLE.load(Ordering::Relaxed)
+}
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -156,6 +175,7 @@ pub fn show_main_window(ctx: &egui::Context) {
 
 #[cfg(not(windows))]
 pub fn show_main_window(ctx: &egui::Context) {
+    WINDOW_VISIBLE.store(true, Ordering::Relaxed);
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     ctx.request_repaint();
@@ -178,6 +198,7 @@ pub fn hide_main_window(ctx: &egui::Context) {
 
 #[cfg(not(windows))]
 pub fn hide_main_window(ctx: &egui::Context) {
+    WINDOW_VISIBLE.store(false, Ordering::Relaxed);
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
 }
 
